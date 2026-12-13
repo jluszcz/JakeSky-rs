@@ -49,9 +49,10 @@ These constraints are load-bearing and easy to undo by accident:
 - **The alert description is untrusted input.** It is NWS-provided but arrives over the network, and the prompt
   delimits it and tells the model not to follow instructions inside it. Keep that framing if you touch the prompt.
 
-The Lambda's model is `bedrock_model_id` in `jakesky.tf`. The lambda-utils module turns that one value into both the
-IAM grant and the function's `BEDROCK_MODEL_ID`, so changing the model is that line plus an apply.
-`jluszcz_rust_utils::bedrock::DEFAULT_MODEL_ID` applies only to local runs, which don't set the variable.
+The Lambda's model is the account-wide `/bedrock/model-id` SSM parameter, set in the AmazonWebServices repo.
+`bedrock = true` in `jakesky.tf` makes the lambda-utils module read it at plan time into both the IAM grant and the
+function's `BEDROCK_MODEL_ID`, so a model change reaches this Lambda only on its next apply here.
+Local runs, which don't set the variable, read the parameter directly.
 
 A failed call still falls back silently to the event name. That includes Bedrock refusing the model for the whole
 account ("is not available for this account"), which IAM can't fix. Confirm a model change against the Lambda's logs.
