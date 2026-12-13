@@ -40,7 +40,7 @@ The Lambda function uses OpenWeather and reads configuration from the following 
 - `JAKESKY_LATITUDE`
 - `JAKESKY_LONGITUDE`
 
-It handles AWS EventBridge warmup events automatically.
+It answers `{"smoke-test": true}` with an empty response, which the deploy workflow uses to check that a new build starts.
 
 #### Building for Lambda
 

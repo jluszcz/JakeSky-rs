@@ -23,12 +23,19 @@ provider "aws" {
 }
 
 module "lambda" {
-  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.1.0"
+  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.2.0"
 
   name              = "jakesky"
   description       = "Retrieve local weather for commutes and lunchtime"
   github_repository = "jluszcz/JakeSky-rs"
   timeout           = 10
+  # Lambda allocates CPU in proportion to memory. At 128 MB a request took
+  # ~2s while using 25 MB, against Alexa's 8s limit.
+  memory_size = 512
+
+  # Both the IAM grant and the BEDROCK_MODEL_ID the function reads come from
+  # this line; rust-utils' DEFAULT_MODEL_ID only matters for local runs.
+  bedrock_model_id = "us.anthropic.claude-haiku-5-5"
 
   environment = {
     JAKESKY_LATITUDE  = var.jakesky_latitude
@@ -73,29 +80,14 @@ moved {
   to   = module.lambda.aws_iam_role_policy_attachment.github_deploy
 }
 
-data "aws_iam_policy_document" "bedrock" {
-  statement {
-    actions = ["bedrock:InvokeModel"]
-    # Cross-region inference profiles route through multiple regions, so the wildcard region is required.
-    # Both the foundation model and inference profile ARNs are needed: the profile is what gets invoked,
-    # and it in turn routes to the underlying foundation model.
-    # These must match jluszcz_rust_utils::bedrock::DEFAULT_MODEL_ID (or BEDROCK_MODEL_ID, if set); a mismatch
-    # surfaces only as AccessDenied, which ai.rs swallows into the event-name fallback.
-    resources = [
-      "arn:aws:bedrock:*::foundation-model/anthropic.claude-haiku-5-5",
-      "arn:aws:bedrock:*:*:inference-profile/us.anthropic.claude-haiku-5-5",
-    ]
-  }
+moved {
+  from = aws_iam_policy.bedrock
+  to   = module.lambda.aws_iam_policy.bedrock[0]
 }
 
-resource "aws_iam_policy" "bedrock" {
-  name   = "jakesky.bedrock"
-  policy = data.aws_iam_policy_document.bedrock.json
-}
-
-resource "aws_iam_role_policy_attachment" "bedrock" {
-  role       = module.lambda.role_name
-  policy_arn = aws_iam_policy.bedrock.arn
+moved {
+  from = aws_iam_role_policy_attachment.bedrock
+  to   = module.lambda.aws_iam_role_policy_attachment.bedrock[0]
 }
 
 resource "aws_lambda_permission" "allow_alexa" {
