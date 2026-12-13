@@ -41,6 +41,8 @@ jobs:
     with:
       aws-region: us-east-1
       project: jakesky
+      # Answered by `is_smoke_test` in src/lambda.rs without calling the weather API.
+      smoke-test-payload: '{"smoke-test": true}'
     secrets:
       aws-account-id: ${{ secrets.AWS_ACCOUNT_ID }}
 

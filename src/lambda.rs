@@ -55,12 +55,11 @@ async fn main() -> Result<(), lambda_runtime::Error> {
     .await
 }
 
-fn is_warmup_event(event: &Value) -> bool {
-    "Scheduled Event"
-        == event
-            .get("detail-type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("no detail-type")
+/// The deploy workflow's post-deploy probe (`smoke-test-payload` in ci.yml).
+/// Getting this far proves the binary starts and its configuration loads;
+/// answering it must not touch the weather API or Bedrock.
+fn is_smoke_test(event: &Value) -> bool {
+    event.get("smoke-test").and_then(Value::as_bool) == Some(true)
 }
 
 /// `fetch`'s report, or the spoken apology if it fails or overruns `timeout`.
@@ -89,7 +88,7 @@ async fn function(
     state: &State,
     event: LambdaEvent<Value>,
 ) -> Result<Value, lambda_runtime::Error> {
-    if is_warmup_event(&event.payload) {
+    if is_smoke_test(&event.payload) {
         return Ok(json!({}));
     }
 
@@ -126,6 +125,17 @@ mod test {
         response["response"]["outputSpeech"]["text"]
             .as_str()
             .expect("speech text")
+    }
+
+    #[test]
+    fn smoke_test_event_is_recognized() {
+        assert!(is_smoke_test(&json!({ "smoke-test": true })));
+    }
+
+    #[test]
+    fn alexa_requests_are_not_smoke_tests() {
+        assert!(!is_smoke_test(&json!({ "version": "1.0", "request": {} })));
+        assert!(!is_smoke_test(&json!({ "smoke-test": "true" })));
     }
 
     #[tokio::test]
