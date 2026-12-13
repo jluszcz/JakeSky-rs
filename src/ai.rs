@@ -7,6 +7,7 @@ use anyhow::{Result, anyhow};
 use jluszcz_rust_utils::bedrock::BedrockClient;
 use log::debug;
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 /// Bedrock call budget. The Lambda timeout is 10s and we still need to
 /// render the response, so fail fast into the event-name fallback rather
@@ -76,6 +77,21 @@ impl BedrockSummarizer {
 pub async fn summarizer_for(alerts: &[WeatherAlert]) -> Option<BedrockSummarizer> {
     if needs_llm_fallback(alerts) {
         Some(BedrockSummarizer::from_env().await)
+    } else {
+        None
+    }
+}
+
+/// [`summarizer_for`], but built at most once per `cell`: a warm Lambda
+/// container reuses the client, and its resolved credentials, across
+/// invocations. Like `summarizer_for`, it touches AWS only when an alert
+/// needs the fallback.
+pub async fn cached_summarizer_for<'a>(
+    cell: &'a OnceCell<BedrockSummarizer>,
+    alerts: &[WeatherAlert],
+) -> Option<&'a BedrockSummarizer> {
+    if needs_llm_fallback(alerts) {
+        Some(cell.get_or_init(BedrockSummarizer::from_env).await)
     } else {
         None
     }

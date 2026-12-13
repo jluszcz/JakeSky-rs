@@ -55,15 +55,20 @@ pub async fn forecast<S: AlertSummarize>(
 
     info!(r#"Forecast: "{forecast}""#);
 
-    Ok(json!({
+    Ok(speech(&forecast))
+}
+
+/// An Alexa response that reads `text` aloud.
+pub fn speech(text: &str) -> Value {
+    json!({
         "version": "1.0",
         "response": {
             "outputSpeech": {
                 "type": "PlainText",
-                "text": forecast,
+                "text": text,
             }
         }
-    }))
+    })
 }
 
 async fn to_forecast<S: AlertSummarize>(

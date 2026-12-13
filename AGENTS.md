@@ -37,10 +37,14 @@ before they are read:
 3. **Bedrock only if the rules come up empty** (`ai.rs`). A run with no vague alerts never loads AWS config or
    credentials — keep it that way. On failure the raw event name is read.
 
-Three constraints in `ai.rs` are load-bearing and easy to undo by accident:
+These constraints are load-bearing and easy to undo by accident:
 
 - **`BEDROCK_TIMEOUT` is 2 seconds** against a 10-second Lambda timeout, because the response still has to be
   rendered afterwards. Failing fast into the event-name fallback beats a voice request that times out.
+- **`WEATHER_TIMEOUT` (`lambda.rs`) is 3 seconds** against Alexa's 8-second limit, with up to two sequential Bedrock
+  calls (one per announced alert) and rendering still to come. A failed or slow weather fetch is answered with a
+  spoken apology, which is a *successful* invocation: it doesn't count toward the errors alarm, by design, since the
+  person who asked already heard about it.
 - **`MAX_SUMMARY_WORDS` caps what gets read aloud**, so a misbehaving model cannot dump a sentence into TTS.
 - **The alert description is untrusted input.** It is NWS-provided but arrives over the network, and the prompt
   delimits it and tells the model not to follow instructions inside it. Keep that framing if you touch the prompt.
