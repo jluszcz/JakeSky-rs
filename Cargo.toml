@@ -10,7 +10,7 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
-jluszcz_rust_utils = { git = "https://github.com/jluszcz/rust-utils", features = ["bedrock", "cli", "lambda", "query"] }
+jluszcz_rust_utils = { git = "https://github.com/jluszcz/rust-utils", features = ["bedrock", "cli", "lambda", "query", "ssm"] }
 lambda_runtime = "1"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }

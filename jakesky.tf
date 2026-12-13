@@ -7,8 +7,6 @@ terraform {
 }
 
 # Sourced from environment variables named TF_VAR_${VAR_NAME}
-variable "jakesky_api_key" {}
-
 variable "jakesky_skill_id" {}
 
 variable "jakesky_latitude" {}
@@ -25,7 +23,7 @@ provider "aws" {
 }
 
 module "lambda" {
-  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.0.0"
+  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.1.0"
 
   name              = "jakesky"
   description       = "Retrieve local weather for commutes and lunchtime"
@@ -33,10 +31,11 @@ module "lambda" {
   timeout           = 10
 
   environment = {
-    JAKESKY_API_KEY   = var.jakesky_api_key
     JAKESKY_LATITUDE  = var.jakesky_latitude
     JAKESKY_LONGITUDE = var.jakesky_longitude
   }
+
+  secrets = ["JAKESKY_API_KEY"]
 }
 
 moved {

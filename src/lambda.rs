@@ -5,7 +5,7 @@ use jakesky::ai::{self, BedrockSummarizer};
 use jakesky::weather::{ApiKey, WeatherProvider, WeatherReport};
 use jakesky::{APP_NAME, alexa};
 use jluszcz_rust_utils::cache::CacheMode;
-use jluszcz_rust_utils::lambda;
+use jluszcz_rust_utils::{lambda, ssm, tls};
 use lambda_runtime::LambdaEvent;
 use log::error;
 use serde_json::{Value, json};
@@ -32,9 +32,9 @@ struct State {
 }
 
 impl State {
-    fn from_env() -> Result<Self> {
+    async fn from_env() -> Result<Self> {
         Ok(Self {
-            api_key: ApiKey::new(env::var("JAKESKY_API_KEY")?)
+            api_key: ApiKey::new(ssm::secret("JAKESKY_API_KEY").await?)
                 .context("JAKESKY_API_KEY is invalid")?,
             latitude: env::var("JAKESKY_LATITUDE")?.parse()?,
             longitude: env::var("JAKESKY_LONGITUDE")?.parse()?,
@@ -45,7 +45,9 @@ impl State {
 
 #[tokio::main]
 async fn main() -> Result<(), lambda_runtime::Error> {
-    let state = State::from_env()?;
+    // `lambda::run` would install it too, but the SSM read below is HTTPS and comes first.
+    tls::install_default_provider();
+    let state = State::from_env().await?;
 
     lambda::run(APP_NAME, module_path!(), false, |event| {
         function(&state, event)
