@@ -20,6 +20,11 @@ and `clippy`. On a push to `main`, CI also packages and deploys the Lambda; Terr
 
 The Terraform check is deliberately absent from `on.push.paths`. That filter gates the *whole* workflow, and `package`/`deploy` are gated only by `if: github.event_name == 'push'` — listing `.tf` there would make a Terraform-only push to `main` deploy the Lambda. The `pull_request` trigger has no path filter, so the check still runs on every PR, which is where it gates.
 
+The function, its execution role and log group, its errors alarm and the GitHub deploy role come from the
+[`lambda-utils`](https://github.com/jluszcz/lambda-utils) Terraform module; only this function's own policies and
+triggers are declared here. The deploy role trusts `refs/heads/main` only, so a workflow on any other branch cannot
+assume it. The alarm mails the account's `alarms` SNS topic, which lives in the AmazonWebServices repo.
+
 ## Alert Summarization
 
 NWS event names like "Special Weather Statement" say nothing useful out loud, so alerts go through three stages
