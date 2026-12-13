@@ -35,7 +35,8 @@ module "lambda" {
 
   # Both the IAM grant and the BEDROCK_MODEL_ID the function reads come from
   # this line; rust-utils' DEFAULT_MODEL_ID only matters for local runs.
-  bedrock_model_id = "us.anthropic.claude-haiku-5-5"
+  # Haiku 4.5 because AWS hasn't granted this account Haiku 5.5 or GPT-6 Luna.
+  bedrock_model_id = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 
   environment = {
     JAKESKY_LATITUDE  = var.jakesky_latitude
