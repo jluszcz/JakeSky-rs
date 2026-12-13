@@ -23,7 +23,7 @@ provider "aws" {
 }
 
 module "lambda" {
-  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.2.0"
+  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.3.0"
 
   name              = "jakesky"
   description       = "Retrieve local weather for commutes and lunchtime"
@@ -33,10 +33,9 @@ module "lambda" {
   # ~2s while using 25 MB, against Alexa's 8s limit.
   memory_size = 512
 
-  # Both the IAM grant and the BEDROCK_MODEL_ID the function reads come from
-  # this line; rust-utils' DEFAULT_MODEL_ID only matters for local runs.
-  # Haiku 4.5 because AWS hasn't granted this account Haiku 5.5 or GPT-6 Luna.
-  bedrock_model_id = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+  # The account's shared model, from the AmazonWebServices repo's
+  # /bedrock/model-id parameter, read at plan time.
+  bedrock = true
 
   environment = {
     JAKESKY_LATITUDE  = var.jakesky_latitude
