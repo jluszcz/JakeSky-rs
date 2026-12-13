@@ -36,7 +36,7 @@ Options can also be provided via environment variables:
 
 The Lambda function uses OpenWeather and reads configuration from the following environment variables:
 
-- `JAKESKY_API_KEY`
+- `JAKESKY_API_KEY_PARAMETER`: the SSM SecureString parameter holding the API key, read once per container
 - `JAKESKY_LATITUDE`
 - `JAKESKY_LONGITUDE`
 

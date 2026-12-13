@@ -57,5 +57,9 @@ otherwise every call is denied and silently falls back to the event name.
 
 ## Gotchas
 
+- The Lambda reads its OpenWeather key from the SSM parameter `/jakesky/JAKESKY_API_KEY` at cold start, and fails
+  init while that parameter holds the module's `UNSET:` placeholder. Terraform writes the placeholder whenever it
+  creates or recreates the parameter, so run `aws ssm put-parameter --overwrite` right after any such apply.
+
 - `hours_of_interest` can add 10pm on weekends, but every production caller passes `add_weekend_hour: false`, so
   that behavior is reachable only from tests.
