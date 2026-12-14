@@ -1,5 +1,5 @@
 use crate::ai::AlertSummarize;
-use crate::alert_summary::{extract_phenomenon, is_vague_event};
+use crate::alert_summary::{extract_phenomenon, is_vague_event, needs_summary};
 use crate::weather::{Weather, WeatherAlert};
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Timelike, Utc};
@@ -33,7 +33,7 @@ async fn alert_subject<S: AlertSummarize>(
         return AlertSubject::Phenomenon(phenomenon);
     }
 
-    if let Some(summarizer) = summarizer {
+    if let Some(summarizer) = summarizer.filter(|_| needs_summary(alert)) {
         match summarizer
             .summarize_alert(&alert.event, &alert.description)
             .await
@@ -43,6 +43,9 @@ async fn alert_subject<S: AlertSummarize>(
         }
     }
 
+    if event_lower.trim().is_empty() {
+        return AlertSubject::Event("weather alert".to_string());
+    }
     AlertSubject::Event(event_lower)
 }
 
@@ -299,6 +302,65 @@ mod test {
         assert!(!forecast[1].contains("And"));
         assert!(forecast[2].contains("And"));
 
+        Ok(())
+    }
+
+    fn unnamed_alert(description: &str) -> WeatherAlert {
+        let now = Utc::now().with_timezone(&Tz::UTC);
+        WeatherAlert {
+            event: String::new(),
+            sender_name: "NWS".to_string(),
+            start: now + Duration::hours(2),
+            end: now + Duration::hours(18),
+            description: description.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unnamed_alert_uses_description_phenomenon() -> Result<()> {
+        let weather = vec![Weather::test(Some("sunny"))];
+        let alerts = vec![unnamed_alert("Areas of dense fog are expected.")];
+
+        let forecast = to_forecast(weather, alerts, NO_SUMMARIZER).await?;
+
+        assert!(
+            forecast[1].starts_with("There will be dense fog"),
+            "{}",
+            forecast[1]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unnamed_alert_without_phenomenon_is_a_weather_alert() -> Result<()> {
+        let weather = vec![Weather::test(Some("sunny"))];
+        let alerts = vec![unnamed_alert("Something unusual.")];
+
+        let forecast = to_forecast(weather, alerts, NO_SUMMARIZER).await?;
+
+        assert!(
+            forecast[1].starts_with("There is a weather alert "),
+            "{}",
+            forecast[1]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_blank_alert_is_not_sent_to_summarizer() -> Result<()> {
+        let weather = vec![Weather::test(Some("sunny"))];
+        let alerts = vec![unnamed_alert("  ")];
+        let stub = StubSummarizer {
+            phrase: Some("invented phenomenon".to_string()),
+        };
+
+        let forecast = to_forecast(weather, alerts, Some(&stub)).await?;
+
+        assert!(
+            forecast[1].starts_with("There is a weather alert "),
+            "{}",
+            forecast[1]
+        );
         Ok(())
     }
 

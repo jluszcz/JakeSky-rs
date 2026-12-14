@@ -33,12 +33,14 @@ pub fn retain_relevant(alerts: Vec<WeatherAlert>) -> Vec<WeatherAlert> {
 }
 
 /// NWS event names that are too generic to be useful on their own — they
-/// require the description to know what's actually being warned about.
+/// require the description to know what's actually being warned about. A blank
+/// name counts too: OpenWeather's One Call 4.0 can return alerts with an empty
+/// `event`.
 pub fn is_vague_event(event: &str) -> bool {
     let normalized = event.trim().to_lowercase();
     matches!(
         normalized.as_str(),
-        "special weather statement" | "hazardous weather outlook" | "weather advisory"
+        "" | "special weather statement" | "hazardous weather outlook" | "weather advisory"
     )
 }
 
@@ -47,9 +49,15 @@ pub fn is_vague_event(event: &str) -> bool {
 /// Callers use this to avoid initializing the Bedrock client (and paying
 /// the AWS config/credential load) when no alert needs it.
 pub fn needs_llm_fallback(alerts: &[WeatherAlert]) -> bool {
-    alerts
-        .iter()
-        .any(|a| is_vague_event(&a.event) && extract_phenomenon(&a.description).is_none())
+    alerts.iter().any(needs_summary)
+}
+
+/// True if `alert` is vague, the rules find nothing, and there is a description for the LLM to
+/// read. With a blank description the model has nothing to go on and would only invent a phrase.
+pub fn needs_summary(alert: &WeatherAlert) -> bool {
+    is_vague_event(&alert.event)
+        && !alert.description.trim().is_empty()
+        && extract_phenomenon(&alert.description).is_none()
 }
 
 /// Scan a description for a concrete weather phenomenon. Returns a short
@@ -132,6 +140,12 @@ mod test {
         assert!(is_vague_event("special weather statement"));
         assert!(is_vague_event("Hazardous Weather Outlook"));
         assert!(is_vague_event("Weather Advisory"));
+    }
+
+    #[test]
+    fn blank_event_is_vague() {
+        assert!(is_vague_event(""));
+        assert!(is_vague_event("  "));
     }
 
     #[test]

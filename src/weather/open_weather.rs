@@ -5,16 +5,52 @@ use chrono::{DateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use jluszcz_rust_utils::cache::{CacheMode, dated_cache_path, try_cached_query_json};
 use jluszcz_rust_utils::query;
+use log::warn;
 use serde::Deserialize;
 use std::str::FromStr;
+use std::time::Duration;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
+
+/// One Call API 4.0. Unlike 3.0's single `onecall` request, current conditions, the hourly
+/// timeline and each alert are separate (separately billed) endpoints.
+const BASE_URL: &str = "https://api.openweathermap.org/data/4.0/onecall";
+
+/// Alerts are fetched in a second round trip after current conditions and the hourly timeline,
+/// all inside the Lambda's 3-second weather timeout. Past this budget, the forecast is read
+/// without the alerts that haven't arrived, rather than failing into the spoken apology.
+const ALERT_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Debug)]
-struct Response {
+struct CurrentResponse {
     timezone: String,
-    current: WeatherItem,
-    hourly: Vec<WeatherItem>,
-    #[serde(default)]
-    alerts: Vec<Alert>,
+    data: Vec<WeatherItem>,
+}
+
+#[derive(Deserialize, Debug)]
+struct TimelineResponse {
+    data: Vec<WeatherItem>,
+}
+
+/// The docs show the alert endpoint returning the alert as the top-level object but also call
+/// it "1 record", which every other 4.0 endpoint wraps in `data`; accept either.
+#[derive(Deserialize, Debug)]
+#[serde(untagged)]
+enum AlertResponse {
+    Wrapped { data: Vec<Alert> },
+    Bare(Alert),
+}
+
+impl AlertResponse {
+    fn into_alert(self) -> Result<Alert> {
+        match self {
+            Self::Bare(alert) => Ok(alert),
+            Self::Wrapped { data } => data
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("Alert response contained no records")),
+        }
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -25,10 +61,43 @@ struct Alert {
     start: DateTime<Utc>,
     #[serde(with = "ts_seconds")]
     end: DateTime<Utc>,
-    description: String,
+    description: AlertDescription,
+}
+
+/// 4.0 documents the description as one entry per language, while its migration guide calls
+/// the field unchanged from 3.0's plain string; accept either.
+#[derive(Deserialize, Debug)]
+#[serde(untagged)]
+enum AlertDescription {
+    Text(String),
+    Localized(Vec<LocalizedText>),
+}
+
+#[derive(Deserialize, Debug)]
+struct LocalizedText {
     #[serde(default)]
-    #[allow(dead_code)] // Part of API response, not currently used
-    tags: Vec<String>,
+    language: String,
+    description: String,
+}
+
+impl AlertDescription {
+    /// The English text, since it is read aloud by an English voice; otherwise the first.
+    fn into_english(self) -> String {
+        match self {
+            Self::Text(text) => text,
+            Self::Localized(mut texts) => {
+                let index = texts
+                    .iter()
+                    .position(|t| t.language.to_ascii_lowercase().starts_with("en"))
+                    .unwrap_or(0);
+                if texts.is_empty() {
+                    String::new()
+                } else {
+                    texts.swap_remove(index).description
+                }
+            }
+        }
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -42,6 +111,10 @@ struct WeatherItem {
 
     #[serde(alias = "feels_like", default)]
     apparent_temp: Option<f64>,
+
+    /// IDs of the alerts in effect, each fetched separately from the alert endpoint.
+    #[serde(default)]
+    alerts: Vec<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -106,7 +179,7 @@ fn filter_alerts(alerts: Vec<Alert>, timezone: Tz) -> Vec<WeatherAlert> {
                     sender_name: alert.sender_name,
                     start,
                     end,
-                    description: alert.description,
+                    description: alert.description.into_english(),
                 })
             } else {
                 None
@@ -115,15 +188,19 @@ fn filter_alerts(alerts: Vec<Alert>, timezone: Tz) -> Vec<WeatherAlert> {
         .collect()
 }
 
-fn parse_response(response: Response, timezone: Tz) -> Result<Vec<Weather>> {
-    let mut weather = Vec::with_capacity(1 + response.hourly.len());
+fn parse_weather(
+    current: &WeatherItem,
+    hourly: &[WeatherItem],
+    timezone: Tz,
+) -> Result<Vec<Weather>> {
+    let mut weather = Vec::with_capacity(1 + hourly.len());
     weather.push(
-        to_weather(timezone, &response.current)
+        to_weather(timezone, current)
             .with_context(|| "Failed to parse current weather from OpenWeather")?,
     );
 
-    for (index, hourly) in response.hourly.iter().enumerate() {
-        weather.push(to_weather(timezone, hourly).with_context(|| {
+    for (index, item) in hourly.iter().enumerate() {
+        weather.push(to_weather(timezone, item).with_context(|| {
             format!("Failed to parse hourly weather entry {index} from OpenWeather")
         })?);
     }
@@ -137,45 +214,137 @@ pub async fn get_weather(
     latitude: f64,
     longitude: f64,
 ) -> Result<WeatherForecast> {
-    let cache_path = dated_cache_path(&format!("openweather_{latitude:.1}_{longitude:.1}"));
+    let location = format!("{latitude:.1}_{longitude:.1}");
+    let current_path = dated_cache_path(&format!("openweather_current_{location}"));
+    let hourly_path = dated_cache_path(&format!("openweather_hourly_{location}"));
 
-    let mut response: Response = try_cached_query_json(cache_mode, &cache_path, || {
-        query(api_key, latitude, longitude)
-    })
-    .await
-    .with_context(|| {
-        format!(
-            "Failed to get weather data from OpenWeather for coordinates {latitude}, {longitude}"
-        )
-    })?;
+    let (current, hourly) = tokio::try_join!(
+        async {
+            try_cached_query_json::<CurrentResponse, _>(cache_mode, &current_path, || {
+                query_location("current", api_key, latitude, longitude)
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to get current weather from OpenWeather for {latitude}, {longitude}"
+                )
+            })
+        },
+        async {
+            try_cached_query_json::<TimelineResponse, _>(cache_mode, &hourly_path, || {
+                query_location("timeline/1h", api_key, latitude, longitude)
+            })
+            .await
+            .with_context(|| {
+                format!("Failed to get hourly weather from OpenWeather for {latitude}, {longitude}")
+            })
+        },
+    )?;
 
-    let timezone = Tz::from_str(&response.timezone).with_context(|| {
+    let timezone = Tz::from_str(&current.timezone).with_context(|| {
         format!(
             "Failed to parse timezone '{}' from OpenWeather API",
-            response.timezone
+            current.timezone
         )
     })?;
 
-    let alerts = filter_alerts(std::mem::take(&mut response.alerts), timezone);
+    let mut current_items = current.data;
+    if current_items.is_empty() {
+        return Err(anyhow!("OpenWeather returned no current weather"));
+    }
+    let current_item = current_items.swap_remove(0);
 
-    let mut weather = parse_response(response, timezone)
+    let weather = parse_weather(&current_item, &hourly.data, timezone)
         .with_context(|| "Failed to parse OpenWeather API response")?;
 
+    // An alert that starts later is listed only on the hours it covers, not on current conditions.
+    let mut alert_ids: Vec<String> = Vec::new();
+    for id in current_item
+        .alerts
+        .iter()
+        .chain(hourly.data.iter().flat_map(|item| item.alerts.iter()))
+    {
+        if !alert_ids.contains(id) {
+            alert_ids.push(id.clone());
+        }
+    }
+
+    let alerts = get_alerts(cache_mode, api_key, alert_ids).await;
+    let alerts = filter_alerts(alerts, timezone);
+
+    let mut weather = weather.into_iter();
     Ok(WeatherForecast {
         timezone,
-        current: weather.remove(0),
-        upcoming: weather,
+        current: weather
+            .next()
+            .expect("parse_weather always yields current weather"),
+        upcoming: weather.collect(),
         alerts,
     })
 }
 
-async fn query(api_key: &ApiKey, latitude: f64, longitude: f64) -> Result<String> {
+/// Fetches every alert concurrently, in the order OpenWeather listed them. An alert that cannot
+/// be fetched within [`ALERT_TIMEOUT`] is logged and left out: the forecast is still worth
+/// reading without it.
+async fn get_alerts(cache_mode: CacheMode, api_key: &ApiKey, ids: Vec<String>) -> Vec<Alert> {
+    let mut tasks = JoinSet::new();
+    for (index, id) in ids.into_iter().enumerate() {
+        let api_key = api_key.clone();
+        tasks.spawn(async move {
+            let alert = get_alert(cache_mode, &api_key, &id)
+                .await
+                .with_context(|| format!("Failed to get OpenWeather alert {id}"));
+            (index, alert)
+        });
+    }
+
+    let deadline = Instant::now() + ALERT_TIMEOUT;
+    let mut alerts = Vec::with_capacity(tasks.len());
+    loop {
+        match timeout_at(deadline, tasks.join_next()).await {
+            Ok(None) => break,
+            Ok(Some(Ok((index, Ok(alert))))) => alerts.push((index, alert)),
+            Ok(Some(Ok((_, Err(e))))) => warn!("{e:#}"),
+            Ok(Some(Err(e))) => warn!("OpenWeather alert task failed: {e}"),
+            Err(_) => {
+                // Dropping the JoinSet aborts the fetches still in flight.
+                warn!(
+                    "Gave up on {} OpenWeather alert(s) after {ALERT_TIMEOUT:?}",
+                    tasks.len()
+                );
+                break;
+            }
+        }
+    }
+
+    alerts.sort_by_key(|(index, _)| *index);
+    alerts.into_iter().map(|(_, alert)| alert).collect()
+}
+
+async fn get_alert(cache_mode: CacheMode, api_key: &ApiKey, id: &str) -> Result<Alert> {
+    let cache_path = dated_cache_path(&format!("openweather_alert_{}", cache_safe(id)));
+    let url = format!("{BASE_URL}/alert/{}", path_escape(id));
+
+    try_cached_query_json::<AlertResponse, _>(cache_mode, &cache_path, || async {
+        query::http_get(&url, &[("appid", api_key.as_str())])
+            .await
+            .with_context(|| "Failed to make HTTP request to OpenWeather alert API")
+    })
+    .await?
+    .into_alert()
+}
+
+async fn query_location(
+    endpoint: &str,
+    api_key: &ApiKey,
+    latitude: f64,
+    longitude: f64,
+) -> Result<String> {
     let lat = latitude.to_string();
     let lon = longitude.to_string();
     query::http_get(
-        "https://api.openweathermap.org/data/3.0/onecall",
+        &format!("{BASE_URL}/{endpoint}"),
         &[
-            ("exclude", "minutely,daily"),
             ("units", "imperial"),
             ("appid", api_key.as_str()),
             ("lat", &lat),
@@ -183,23 +352,86 @@ async fn query(api_key: &ApiKey, latitude: f64, longitude: f64) -> Result<String
         ],
     )
     .await
-    .with_context(|| "Failed to make HTTP request to OpenWeather API")
+    .with_context(|| format!("Failed to make HTTP request to OpenWeather {endpoint} API"))
+}
+
+/// Alert IDs are opaque strings from the network (NWS ones contain `:` and `.`), so anything
+/// outside a conservative set is percent-encoded before it becomes a path segment.
+fn path_escape(segment: &str) -> String {
+    segment
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b':' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn cache_safe(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
 
-    const EXAMPLE_API_RESPONSE: &str = r#"{"lat":42.341,"lon":-71.052,"timezone":"America/New_York","timezone_offset":-18000,"current":{"dt":1671203024,"sunrise":1671192428,"sunset":1671225160,"temp":42.53,"feels_like":32.11,"pressure":1012,"humidity":92,"dew_point":40.37,"uvi":0.1,"clouds":100,"visibility":4828,"wind_speed":28.77,"wind_deg":80,"wind_gust":35.68,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10d"},{"id":701,"main":"Mist","description":"mist","icon":"50d"}],"rain":{"1h":3.33}},"hourly":[{"dt":1671202800,"temp":42.53,"feels_like":34.07,"pressure":1012,"humidity":92,"dew_point":40.37,"uvi":0.1,"clouds":100,"visibility":7127,"wind_speed":18.86,"wind_deg":86,"wind_gust":31.61,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10d"}],"pop":1,"rain":{"1h":2.05}},{"dt":1671206400,"temp":42.3,"feels_like":33.62,"pressure":1011,"humidity":93,"dew_point":40.42,"uvi":0.13,"clouds":100,"visibility":4159,"wind_speed":19.42,"wind_deg":89,"wind_gust":33.08,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10d"}],"pop":1,"rain":{"1h":3.16}},{"dt":1671210000,"temp":41.86,"feels_like":33.48,"pressure":1011,"humidity":94,"dew_point":40.26,"uvi":0.14,"clouds":100,"visibility":2510,"wind_speed":17.76,"wind_deg":85,"wind_gust":31,"weather":[{"id":500,"main":"Rain","description":"light rain","icon":"10d"}],"pop":1,"rain":{"1h":0.18}},{"dt":1671213600,"temp":41.47,"feels_like":32.56,"pressure":1009,"humidity":94,"dew_point":39.87,"uvi":0.11,"clouds":100,"visibility":5662,"wind_speed":19.37,"wind_deg":78,"wind_gust":34.07,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10d"}],"pop":1,"rain":{"1h":1.79}},{"dt":1671217200,"temp":41.49,"feels_like":32.4,"pressure":1007,"humidity":95,"dew_point":40.17,"uvi":0.08,"clouds":100,"visibility":6355,"wind_speed":20.15,"wind_deg":78,"wind_gust":34.14,"weather":[{"id":500,"main":"Rain","description":"light rain","icon":"10d"}],"pop":1,"rain":{"1h":0.76}},{"dt":1671220800,"temp":41.34,"feels_like":32.23,"pressure":1005,"humidity":96,"dew_point":39.94,"uvi":0.03,"clouds":100,"visibility":2126,"wind_speed":20,"wind_deg":74,"wind_gust":34.4,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10d"}],"pop":1,"rain":{"1h":1.11}},{"dt":1671224400,"temp":41.65,"feels_like":32.7,"pressure":1004,"humidity":95,"dew_point":40.17,"uvi":0,"clouds":100,"visibility":3394,"wind_speed":19.73,"wind_deg":69,"wind_gust":35.41,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10d"}],"pop":1,"rain":{"1h":1.58}},{"dt":1671228000,"temp":42.49,"feels_like":33.6,"pressure":1003,"humidity":94,"dew_point":40.51,"uvi":0,"clouds":100,"visibility":7509,"wind_speed":20.69,"wind_deg":64,"wind_gust":37.31,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10n"}],"pop":1,"rain":{"1h":2}},{"dt":1671231600,"temp":43.47,"feels_like":34.92,"pressure":1002,"humidity":93,"dew_point":41.2,"uvi":0,"clouds":100,"visibility":6519,"wind_speed":20.51,"wind_deg":64,"wind_gust":36.71,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10n"}],"pop":1,"rain":{"1h":1.95}},{"dt":1671235200,"temp":44.04,"feels_like":36.25,"pressure":1002,"humidity":94,"dew_point":42.08,"uvi":0,"clouds":100,"visibility":6881,"wind_speed":17.96,"wind_deg":63,"wind_gust":33.6,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10n"}],"pop":1,"rain":{"1h":2.84}},{"dt":1671238800,"temp":44.4,"feels_like":37.35,"pressure":1001,"humidity":94,"dew_point":42.48,"uvi":0,"clouds":100,"visibility":6058,"wind_speed":15.5,"wind_deg":59,"wind_gust":29.59,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10n"}],"pop":1,"rain":{"1h":2.45}},{"dt":1671242400,"temp":44.6,"feels_like":37.83,"pressure":1000,"humidity":95,"dew_point":42.87,"uvi":0,"clouds":100,"visibility":7119,"wind_speed":14.63,"wind_deg":56,"wind_gust":29.19,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10n"}],"pop":1,"rain":{"1h":2.26}},{"dt":1671246000,"temp":44.89,"feels_like":38.5,"pressure":999,"humidity":96,"dew_point":43.41,"uvi":0,"clouds":100,"visibility":8211,"wind_speed":13.6,"wind_deg":51,"wind_gust":27.83,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10n"}],"pop":1,"rain":{"1h":1.97}},{"dt":1671249600,"temp":45.18,"feels_like":39.51,"pressure":997,"humidity":96,"dew_point":43.9,"uvi":0,"clouds":100,"visibility":7467,"wind_speed":11.56,"wind_deg":47,"wind_gust":24.81,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10n"}],"pop":1,"rain":{"1h":1.75}},{"dt":1671253200,"temp":45.39,"feels_like":40.08,"pressure":996,"humidity":97,"dew_point":44.26,"uvi":0,"clouds":100,"visibility":7835,"wind_speed":10.65,"wind_deg":40,"wind_gust":23.29,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10n"}],"pop":1,"rain":{"1h":1.51}},{"dt":1671256800,"temp":45.41,"feels_like":40.37,"pressure":995,"humidity":97,"dew_point":44.38,"uvi":0,"clouds":100,"visibility":6352,"wind_speed":9.95,"wind_deg":28,"wind_gust":22.21,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10n"}],"pop":1,"rain":{"1h":1.28}},{"dt":1671260400,"temp":45.23,"feels_like":39.51,"pressure":995,"humidity":96,"dew_point":43.83,"uvi":0,"clouds":100,"visibility":10000,"wind_speed":11.74,"wind_deg":12,"wind_gust":23,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10n"}],"pop":0.89,"rain":{"1h":1.07}},{"dt":1671264000,"temp":44.4,"feels_like":37.31,"pressure":995,"humidity":93,"dew_point":42.33,"uvi":0,"clouds":100,"visibility":10000,"wind_speed":15.61,"wind_deg":2,"wind_gust":27.27,"weather":[{"id":500,"main":"Rain","description":"light rain","icon":"10n"}],"pop":0.92,"rain":{"1h":0.48}},{"dt":1671267600,"temp":41.36,"feels_like":32.85,"pressure":996,"humidity":91,"dew_point":38.61,"uvi":0,"clouds":100,"visibility":10000,"wind_speed":17.67,"wind_deg":338,"wind_gust":30.58,"weather":[{"id":500,"main":"Rain","description":"light rain","icon":"10n"}],"pop":0.92,"rain":{"1h":0.32}},{"dt":1671271200,"temp":37.58,"feels_like":28.31,"pressure":997,"humidity":94,"dew_point":35.65,"uvi":0,"clouds":100,"visibility":1773,"wind_speed":16.35,"wind_deg":310,"wind_gust":29.04,"weather":[{"id":500,"main":"Rain","description":"light rain","icon":"10n"}],"pop":0.95,"rain":{"1h":0.38}},{"dt":1671274800,"temp":36.34,"feels_like":26.85,"pressure":997,"humidity":95,"dew_point":34.75,"uvi":0,"clouds":100,"visibility":72,"wind_speed":15.9,"wind_deg":299,"wind_gust":29.42,"weather":[{"id":601,"main":"Snow","description":"snow","icon":"13n"}],"pop":1,"snow":{"1h":0.54}},{"dt":1671278400,"temp":35.67,"feels_like":26.02,"pressure":998,"humidity":95,"dew_point":34.14,"uvi":0,"clouds":100,"visibility":94,"wind_speed":15.82,"wind_deg":301,"wind_gust":30.27,"weather":[{"id":601,"main":"Snow","description":"snow","icon":"13n"}],"pop":0.95,"snow":{"1h":0.56}},{"dt":1671282000,"temp":35.92,"feels_like":26.56,"pressure":999,"humidity":95,"dew_point":34.41,"uvi":0.02,"clouds":100,"visibility":163,"wind_speed":15.14,"wind_deg":304,"wind_gust":30.15,"weather":[{"id":600,"main":"Snow","description":"light snow","icon":"13d"}],"pop":0.7,"snow":{"1h":0.39}},{"dt":1671285600,"temp":36.93,"feels_like":28.27,"pressure":999,"humidity":94,"dew_point":35.2,"uvi":0.08,"clouds":100,"visibility":2452,"wind_speed":13.89,"wind_deg":300,"wind_gust":27.34,"weather":[{"id":600,"main":"Snow","description":"light snow","icon":"13d"}],"pop":0.7,"snow":{"1h":0.2}},{"dt":1671289200,"temp":37.6,"feels_like":29.52,"pressure":1000,"humidity":92,"dew_point":35.29,"uvi":0.15,"clouds":100,"visibility":6078,"wind_speed":12.8,"wind_deg":299,"wind_gust":25.14,"weather":[{"id":500,"main":"Rain","description":"light rain","icon":"10d"}],"pop":0.73,"rain":{"1h":0.19}},{"dt":1671292800,"temp":38.84,"feels_like":31.59,"pressure":999,"humidity":89,"dew_point":35.6,"uvi":0.53,"clouds":100,"visibility":8840,"wind_speed":11.48,"wind_deg":290,"wind_gust":21.88,"weather":[{"id":804,"main":"Clouds","description":"overcast clouds","icon":"04d"}],"pop":0.72},{"dt":1671296400,"temp":39.85,"feels_like":32.99,"pressure":999,"humidity":83,"dew_point":34.77,"uvi":0.56,"clouds":99,"visibility":10000,"wind_speed":11.14,"wind_deg":281,"wind_gust":20.78,"weather":[{"id":804,"main":"Clouds","description":"overcast clouds","icon":"04d"}],"pop":0.6},{"dt":1671300000,"temp":40.66,"feels_like":33.6,"pressure":999,"humidity":78,"dew_point":34.02,"uvi":0.47,"clouds":99,"visibility":10000,"wind_speed":12.19,"wind_deg":277,"wind_gust":20.87,"weather":[{"id":804,"main":"Clouds","description":"overcast clouds","icon":"04d"}],"pop":0.6},{"dt":1671303600,"temp":41.54,"feels_like":34.39,"pressure":1000,"humidity":74,"dew_point":33.46,"uvi":0.33,"clouds":92,"visibility":10000,"wind_speed":13.11,"wind_deg":274,"wind_gust":21.36,"weather":[{"id":804,"main":"Clouds","description":"overcast clouds","icon":"04d"}],"pop":0.22},{"dt":1671307200,"temp":40.57,"feels_like":33.22,"pressure":1000,"humidity":73,"dew_point":32.36,"uvi":0.13,"clouds":95,"visibility":10000,"wind_speed":12.95,"wind_deg":280,"wind_gust":22.48,"weather":[{"id":804,"main":"Clouds","description":"overcast clouds","icon":"04d"}],"pop":0.14},{"dt":1671310800,"temp":38.95,"feels_like":31.17,"pressure":1001,"humidity":73,"dew_point":30.94,"uvi":0,"clouds":73,"visibility":10000,"wind_speed":12.95,"wind_deg":280,"wind_gust":23.96,"weather":[{"id":803,"main":"Clouds","description":"broken clouds","icon":"04d"}],"pop":0.14},{"dt":1671314400,"temp":37.58,"feels_like":29.53,"pressure":1002,"humidity":74,"dew_point":29.93,"uvi":0,"clouds":62,"visibility":10000,"wind_speed":12.71,"wind_deg":278,"wind_gust":25.41,"weather":[{"id":803,"main":"Clouds","description":"broken clouds","icon":"04n"}],"pop":0.13},{"dt":1671318000,"temp":36.63,"feels_like":28.33,"pressure":1003,"humidity":76,"dew_point":29.39,"uvi":0,"clouds":53,"visibility":10000,"wind_speed":12.68,"wind_deg":274,"wind_gust":26.78,"weather":[{"id":803,"main":"Clouds","description":"broken clouds","icon":"04n"}],"pop":0.13},{"dt":1671321600,"temp":35.62,"feels_like":26.96,"pressure":1003,"humidity":77,"dew_point":28.83,"uvi":0,"clouds":52,"visibility":10000,"wind_speed":12.93,"wind_deg":269,"wind_gust":27.13,"weather":[{"id":803,"main":"Clouds","description":"broken clouds","icon":"04n"}],"pop":0.13},{"dt":1671325200,"temp":34.77,"feels_like":25.47,"pressure":1004,"humidity":78,"dew_point":28.26,"uvi":0,"clouds":57,"visibility":10000,"wind_speed":14.07,"wind_deg":268,"wind_gust":28.07,"weather":[{"id":803,"main":"Clouds","description":"broken clouds","icon":"04n"}],"pop":0},{"dt":1671328800,"temp":34.25,"feels_like":25.02,"pressure":1004,"humidity":76,"dew_point":27.14,"uvi":0,"clouds":54,"visibility":10000,"wind_speed":13.49,"wind_deg":273,"wind_gust":27.89,"weather":[{"id":803,"main":"Clouds","description":"broken clouds","icon":"04n"}],"pop":0},{"dt":1671332400,"temp":33.66,"feels_like":24.66,"pressure":1005,"humidity":75,"dew_point":26.28,"uvi":0,"clouds":41,"visibility":10000,"wind_speed":12.5,"wind_deg":274,"wind_gust":28.97,"weather":[{"id":802,"main":"Clouds","description":"scattered clouds","icon":"03n"}],"pop":0},{"dt":1671336000,"temp":33.13,"feels_like":24.28,"pressure":1005,"humidity":74,"dew_point":25.52,"uvi":0,"clouds":36,"visibility":10000,"wind_speed":11.86,"wind_deg":276,"wind_gust":27.94,"weather":[{"id":802,"main":"Clouds","description":"scattered clouds","icon":"03n"}],"pop":0},{"dt":1671339600,"temp":32.22,"feels_like":23.16,"pressure":1005,"humidity":75,"dew_point":24.93,"uvi":0,"clouds":31,"visibility":10000,"wind_speed":11.74,"wind_deg":271,"wind_gust":27.07,"weather":[{"id":802,"main":"Clouds","description":"scattered clouds","icon":"03n"}],"pop":0},{"dt":1671343200,"temp":31.77,"feels_like":22.5,"pressure":1005,"humidity":74,"dew_point":24.15,"uvi":0,"clouds":28,"visibility":10000,"wind_speed":11.97,"wind_deg":272,"wind_gust":27.76,"weather":[{"id":802,"main":"Clouds","description":"scattered clouds","icon":"03n"}],"pop":0},{"dt":1671346800,"temp":31.41,"feels_like":22.24,"pressure":1006,"humidity":73,"dew_point":23.58,"uvi":0,"clouds":26,"visibility":10000,"wind_speed":11.54,"wind_deg":269,"wind_gust":27.31,"weather":[{"id":802,"main":"Clouds","description":"scattered clouds","icon":"03n"}],"pop":0},{"dt":1671350400,"temp":31.33,"feels_like":22.21,"pressure":1006,"humidity":72,"dew_point":23.2,"uvi":0,"clouds":19,"visibility":10000,"wind_speed":11.41,"wind_deg":266,"wind_gust":27.49,"weather":[{"id":801,"main":"Clouds","description":"few clouds","icon":"02n"}],"pop":0},{"dt":1671354000,"temp":31.39,"feels_like":22.37,"pressure":1006,"humidity":71,"dew_point":22.93,"uvi":0,"clouds":18,"visibility":10000,"wind_speed":11.23,"wind_deg":264,"wind_gust":26.53,"weather":[{"id":801,"main":"Clouds","description":"few clouds","icon":"02n"}],"pop":0},{"dt":1671357600,"temp":31.26,"feels_like":22.44,"pressure":1007,"humidity":71,"dew_point":22.53,"uvi":0,"clouds":16,"visibility":10000,"wind_speed":10.74,"wind_deg":262,"wind_gust":26.13,"weather":[{"id":801,"main":"Clouds","description":"few clouds","icon":"02n"}],"pop":0},{"dt":1671361200,"temp":31.15,"feels_like":22.6,"pressure":1007,"humidity":70,"dew_point":22.12,"uvi":0,"clouds":15,"visibility":10000,"wind_speed":10.13,"wind_deg":259,"wind_gust":24.74,"weather":[{"id":801,"main":"Clouds","description":"few clouds","icon":"02n"}],"pop":0},{"dt":1671364800,"temp":30.97,"feels_like":22.41,"pressure":1007,"humidity":69,"dew_point":21.6,"uvi":0,"clouds":14,"visibility":10000,"wind_speed":10.09,"wind_deg":263,"wind_gust":24.47,"weather":[{"id":801,"main":"Clouds","description":"few clouds","icon":"02n"}],"pop":0},{"dt":1671368400,"temp":31.26,"feels_like":22.91,"pressure":1008,"humidity":66,"dew_point":20.95,"uvi":0.12,"clouds":11,"visibility":10000,"wind_speed":9.82,"wind_deg":263,"wind_gust":24.07,"weather":[{"id":801,"main":"Clouds","description":"few clouds","icon":"02d"}],"pop":0},{"dt":1671372000,"temp":32.63,"feels_like":24.08,"pressure":1008,"humidity":60,"dew_point":19.92,"uvi":0.39,"clouds":9,"visibility":10000,"wind_speed":10.89,"wind_deg":265,"wind_gust":22.73,"weather":[{"id":800,"main":"Clear","description":"clear sky","icon":"01d"}],"pop":0}]}
-"#;
+    const CURRENT_RESPONSE: &str = r#"{"lat":42.341,"lon":-71.052,"timezone":"America/New_York","timezone_offset":-18000,"data":[{"dt":1671203024,"sunrise":1671192428,"sunset":1671225160,"temp":42.53,"feels_like":32.11,"pressure":1012,"humidity":92,"dew_point":40.37,"uvi":0.1,"clouds":100,"visibility":4828,"wind_speed":28.77,"wind_deg":80,"wind_gust":35.68,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10d"},{"id":701,"main":"Mist","description":"mist","icon":"50d"}],"rain":{"1h":3.33},"alerts":["8B46C632-DCA7-44D7-8BDF-02445621BAFF","29F58A35-BB91-4A73-9F46-9FC64BDF604F"]}]}"#;
+
+    const HOURLY_RESPONSE: &str = r#"{"lat":42.341,"lon":-71.052,"timezone":"America/New_York","timezone_offset":-18000,"data":[{"dt":1671202800,"temp":42.53,"feels_like":34.07,"pressure":1012,"humidity":92,"dew_point":40.37,"uvi":0.1,"clouds":100,"visibility":7127,"wind_speed":18.86,"wind_deg":86,"wind_gust":31.61,"weather":[{"id":501,"main":"Rain","description":"moderate rain","icon":"10d"}],"pop":1,"rain":{"1h":2.05}},{"dt":1671206400,"temp":42.3,"feels_like":33.62,"pressure":1011,"humidity":93,"dew_point":40.42,"uvi":0.13,"clouds":100,"visibility":4159,"wind_speed":19.42,"wind_deg":89,"wind_gust":33.08,"weather":[{"id":804,"main":"Clouds","description":"overcast clouds","icon":"04d"}],"pop":1,"alerts":[]}],"next":"https://api.openweathermap.org/data/4.0/onecall/timeline/1h?lat=42.341&lon=-71.052&start=1671274800"}"#;
+
+    const ALERT_RESPONSE: &str = r#"{"id":"2.49.0.0.250.0.FR.20260827100603.644023:FR615:a512b287066f8f19b5b02accccec835d","sender_name":"METEO-FRANCE","event":"","start":1787817940,"end":1787868000,"description":[{"language":"fr-FR","description":"Orages"},{"language":"en-GB","description":"Thunderstorms"}],"tags":["Thunderstorm"]}"#;
 
     #[test]
     fn test_deserialize() -> Result<()> {
-        let response: Response = serde_json::from_str(EXAMPLE_API_RESPONSE)?;
-        let timezone = Tz::from_str(&response.timezone)?;
-        let weathers = parse_response(response, timezone)?;
-        assert!(!weathers.is_empty());
+        let current: CurrentResponse = serde_json::from_str(CURRENT_RESPONSE)?;
+        let hourly: TimelineResponse = serde_json::from_str(HOURLY_RESPONSE)?;
+        let timezone = Tz::from_str(&current.timezone)?;
 
+        let weathers = parse_weather(&current.data[0], &hourly.data, timezone)?;
+
+        assert_eq!(weathers.len(), 3);
+        assert_eq!(weathers[0].summary, "Rain and Mist");
+        assert_eq!(weathers[2].summary, "Cloudy");
+        assert_eq!(current.data[0].alerts.len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn test_alert_prefers_english_description() -> Result<()> {
+        let alert = serde_json::from_str::<AlertResponse>(ALERT_RESPONSE)?.into_alert()?;
+        assert_eq!(alert.sender_name, "METEO-FRANCE");
+        assert_eq!(alert.description.into_english(), "Thunderstorms");
+        Ok(())
+    }
+
+    #[test]
+    fn test_alert_wrapped_in_data_with_plain_description() -> Result<()> {
+        let json = r#"{"data":[{"sender_name":"NWS Boston MA","event":"High Wind Watch","start":1787817940,"end":1787868000,"description":"Wind gusts up to 60 mph."}]}"#;
+        let alert = serde_json::from_str::<AlertResponse>(json)?.into_alert()?;
+        assert_eq!(alert.event, "High Wind Watch");
+        assert_eq!(alert.description.into_english(), "Wind gusts up to 60 mph.");
+        Ok(())
+    }
+
+    #[test]
+    fn test_alert_description_without_english_uses_first() {
+        let description = AlertDescription::Localized(vec![LocalizedText {
+            language: "fr-FR".to_string(),
+            description: "Orages".to_string(),
+        }]);
+        assert_eq!(description.into_english(), "Orages");
+        assert_eq!(AlertDescription::Localized(vec![]).into_english(), "");
+    }
+
+    #[test]
+    fn test_path_escape() {
+        assert_eq!(
+            path_escape("2.49.0:FR615:a512/b?c#d"),
+            "2.49.0:FR615:a512%2Fb%3Fc%23d"
+        );
     }
 }

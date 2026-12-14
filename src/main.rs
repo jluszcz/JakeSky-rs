@@ -19,7 +19,13 @@ struct Args {
     use_cache: bool,
 
     /// Latitude of location to get weather for
-    #[arg(long, alias = "lat", env = "JAKESKY_LATITUDE", hide_env_values = true)]
+    #[arg(
+        long,
+        alias = "lat",
+        env = "JAKESKY_LATITUDE",
+        hide_env_values = true,
+        allow_negative_numbers = true
+    )]
     latitude: f64,
 
     /// Longitude of location to get weather for
@@ -27,7 +33,8 @@ struct Args {
         long,
         alias = "long",
         env = "JAKESKY_LONGITUDE",
-        hide_env_values = true
+        hide_env_values = true,
+        allow_negative_numbers = true
     )]
     longitude: f64,
 
@@ -184,6 +191,17 @@ mod tests {
         assert_eq!(args.latitude, 40.7128);
         assert_eq!(args.longitude, 74.0060);
         assert_eq!(args.provider.id(), WeatherProvider::OpenWeather.id());
+    }
+
+    #[test]
+    fn test_parse_args_negative_coordinates() {
+        let args = parse_args_from(&[
+            "jakesky", "--lat", "-33.8688", "--lon", "-71.052", "-a", "test-key",
+        ])
+        .unwrap();
+
+        assert_eq!(args.latitude, -33.8688);
+        assert_eq!(args.longitude, -71.052);
     }
 
     #[test]

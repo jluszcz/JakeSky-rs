@@ -32,7 +32,9 @@ before they are read:
 
 1. **Exclusion** (`alert_summary.rs`) drops events not worth announcing, before the LLM fallback or the "and N more
    alerts" count sees them. It matches the *whole* event name, so "Rip Current Statement" is silenced while "Rip
-   Current Warning" is still read. Add entries to `EXCLUDED_EVENTS` to silence more.
+   Current Warning" is still read. Add entries to `EXCLUDED_EVENTS` to silence more. OpenWeather's One Call 4.0
+   can return an alert with an empty `event`, which no exclusion matches; it is treated as vague and read as
+   "weather alert" if nothing better is found.
 2. **Rules first** (`alert_summary.rs`) mine the alert *description* for what is actually being warned about.
 3. **Bedrock only if the rules come up empty** (`ai.rs`). A run with no vague alerts never loads AWS config or
    credentials — keep it that way. On failure the raw event name is read.
@@ -45,6 +47,11 @@ These constraints are load-bearing and easy to undo by accident:
   calls (one per announced alert) and rendering still to come. A failed or slow weather fetch is answered with a
   spoken apology, which is a *successful* invocation: it doesn't count toward the errors alarm, by design, since the
   person who asked already heard about it.
+- **`ALERT_TIMEOUT` (`open_weather.rs`) is 1 second**, inside `WEATHER_TIMEOUT`: One Call 4.0 serves each alert from
+  its own endpoint, fetched after current conditions and the hourly timeline. Alerts that miss it are dropped so the
+  forecast is still read.
+- **Only the first page of the hourly timeline is read.** It holds up to 20 hours, enough to reach 6pm from any
+  time of day; the weekend 10pm hour would need the `next` page.
 - **`MAX_SUMMARY_WORDS` caps what gets read aloud**, so a misbehaving model cannot dump a sentence into TTS.
 - **The alert description is untrusted input.** It is NWS-provided but arrives over the network, and the prompt
   delimits it and tells the model not to follow instructions inside it. Keep that framing if you touch the prompt.
