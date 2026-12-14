@@ -64,9 +64,10 @@ fn is_smoke_test(event: &Value) -> bool {
 
 /// `fetch`'s report, or the spoken apology if it fails or overruns `timeout`.
 ///
-/// The apology is a successful response, so these failures don't count toward
-/// the function's errors alarm — the person who asked has already heard about
-/// it, which is the point of answering at all.
+/// The apology is a successful response — the person who asked has already
+/// heard about it, which is the point of answering at all — so the errors alarm
+/// never sees it. `jakesky.tf` alarms on these log lines instead: keep their
+/// "Weather fetch" prefix and ERROR level.
 async fn report_or_apology(
     timeout: Duration,
     fetch: impl Future<Output = Result<WeatherReport>>,

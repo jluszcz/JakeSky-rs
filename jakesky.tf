@@ -97,3 +97,39 @@ resource "aws_lambda_permission" "allow_alexa" {
   principal          = "alexa-appkit.amazon.com"
   event_source_token = var.jakesky_skill_id
 }
+
+# The spoken apology (`report_or_apology` in src/lambda.rs) is a successful
+# invocation, so the module's errors alarm never sees it. Count its log lines
+# instead; the pattern matches the messages that function logs.
+resource "aws_cloudwatch_log_metric_filter" "weather_unavailable" {
+  name           = "jakesky-weather-unavailable"
+  log_group_name = module.lambda.log_group_name
+  pattern        = "{ $.level = \"ERROR\" && $.message = \"Weather fetch*\" }"
+
+  metric_transformation {
+    name      = "WeatherUnavailable"
+    namespace = "JakeSky"
+    value     = "1"
+  }
+}
+
+data "aws_sns_topic" "alarms" {
+  name = "alarms"
+}
+
+resource "aws_cloudwatch_metric_alarm" "weather_unavailable" {
+  alarm_name        = "jakesky-weather-unavailable"
+  alarm_description = "Lambda jakesky answered with the weather-unavailable apology. Logs: ${module.lambda.log_group_name}"
+
+  namespace   = "JakeSky"
+  metric_name = aws_cloudwatch_log_metric_filter.weather_unavailable.metric_transformation[0].name
+
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 0
+  treat_missing_data  = "notBreaching"
+
+  alarm_actions = [data.aws_sns_topic.alarms.arn]
+}
