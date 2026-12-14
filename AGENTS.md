@@ -45,8 +45,8 @@ These constraints are load-bearing and easy to undo by accident:
   rendered afterwards. Failing fast into the event-name fallback beats a voice request that times out.
 - **`WEATHER_TIMEOUT` (`lambda.rs`) is 3 seconds** against Alexa's 8-second limit, with up to two sequential Bedrock
   calls (one per announced alert) and rendering still to come. A failed or slow weather fetch is answered with a
-  spoken apology, which is a *successful* invocation: it doesn't count toward the errors alarm, by design, since the
-  person who asked already heard about it.
+  spoken apology, which is a *successful* invocation, so the errors alarm never sees it. A log metric filter on the
+  apology's "Weather fetch" ERROR lines drives a separate `jakesky-weather-unavailable` alarm to the same topic.
 - **`ALERT_TIMEOUT` (`open_weather.rs`) is 1 second**, inside `WEATHER_TIMEOUT`: One Call 4.0 serves each alert from
   its own endpoint, fetched after current conditions and the hourly timeline. Alerts that miss it are dropped so the
   forecast is still read.
