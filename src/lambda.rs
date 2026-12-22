@@ -5,7 +5,7 @@ use jakesky::ai::{self, BedrockSummarizer};
 use jakesky::weather::{ApiKey, WeatherProvider, WeatherReport};
 use jakesky::{APP_NAME, alexa};
 use jluszcz_rust_utils::cache::CacheMode;
-use jluszcz_rust_utils::{lambda, ssm, tls};
+use jluszcz_rust_utils::{lambda, ssm};
 use lambda_runtime::LambdaEvent;
 use log::error;
 use serde_json::{Value, json};
@@ -45,14 +45,7 @@ impl State {
 
 #[tokio::main]
 async fn main() -> Result<(), lambda_runtime::Error> {
-    // `lambda::run` would install it too, but the SSM read below is HTTPS and comes first.
-    tls::install_default_provider();
-    let state = State::from_env().await?;
-
-    lambda::run(APP_NAME, module_path!(), false, |event| {
-        function(&state, event)
-    })
-    .await
+    lambda::run_with_state(APP_NAME, module_path!(), false, State::from_env, function).await
 }
 
 /// The deploy workflow's post-deploy probe (`smoke-test-payload` in ci.yml).
