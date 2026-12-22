@@ -39,7 +39,7 @@ async fn alert_subject<S: AlertSummarize>(
             .await
         {
             Ok(phrase) => return AlertSubject::Phenomenon(phrase),
-            Err(e) => warn!("Bedrock summarization failed for {:?}: {e}", alert.event),
+            Err(e) => warn!("Bedrock summarization failed for {:?}: {e:#}", alert.event),
         }
     }
 
