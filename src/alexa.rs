@@ -39,7 +39,7 @@ async fn alert_subject<S: AlertSummarize>(
             .await
         {
             Ok(phrase) => return AlertSubject::Phenomenon(phrase),
-            Err(e) => warn!("Bedrock summarization failed for {:?}: {e}", alert.event),
+            Err(e) => warn!("Bedrock summarization failed for {:?}: {e:#}", alert.event),
         }
     }
 
@@ -120,7 +120,8 @@ fn speakable_timestamp(timestamp: &DateTime<Tz>) -> String {
 }
 
 fn speakable_weather(weather: &Weather) -> String {
-    let temp = weather.apparent_temp.unwrap_or(weather.temp) as i64;
+    // `as` alone truncates toward zero, which would read 71.9 as 71.
+    let temp = weather.apparent_temp.unwrap_or(weather.temp).round() as i64;
     format_temp_and_summary(temp, &weather.summary)
 }
 
@@ -256,6 +257,33 @@ mod test {
     fn test_speakable_weather() {
         assert!(format_temp_and_summary(72, "foo").starts_with("72 and"));
         assert!(format_temp_and_summary(-72, "foo").starts_with("72 below and"));
+    }
+
+    #[test]
+    fn test_speakable_weather_rounds_to_nearest_degree() {
+        for (temp, expected) in [
+            (71.9, "72 and sunny"),
+            (71.4, "71 and sunny"),
+            (0.6, "1 and sunny"),
+            (0.4, "0 and sunny"),
+            (-0.4, "0 and sunny"),
+            (-0.6, "1 below and sunny"),
+            (-0.9, "1 below and sunny"),
+            (-5.4, "5 below and sunny"),
+            (-5.6, "6 below and sunny"),
+        ] {
+            let actual = Weather {
+                temp,
+                ..Weather::test(Some("sunny"))
+            };
+            assert_eq!(speakable_weather(&actual), expected, "temp {temp}");
+
+            let apparent = Weather {
+                apparent_temp: Some(temp),
+                ..Weather::test(Some("sunny"))
+            };
+            assert_eq!(speakable_weather(&apparent), expected, "apparent {temp}");
+        }
     }
 
     #[tokio::test]
