@@ -1541,7 +1541,7 @@ dependencies = [
 [[package]]
 name = "jluszcz_rust_utils"
 version = "0.1.0"
-source = "git+https://github.com/jluszcz/rust-utils#50094dbfa95ca2c13004d12b5b9ffd7f4aad87a8"
+source = "git+https://github.com/jluszcz/rust-utils#68d6ee809b8b027df8a04ea6dc7c3c8dcbad85a5"
 dependencies = [
  "anyhow",
  "aws-config",
