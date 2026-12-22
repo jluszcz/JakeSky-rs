@@ -1,8 +1,21 @@
 terraform {
+  # 1.11 is the floor for lambda-utils, which uses write-only arguments.
+  required_version = ">= 1.11"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.37"
+    }
+  }
+
   backend "s3" {
     bucket = "jluszcz-tf-state"
     key    = "jakesky"
     region = "us-east-2"
+
+    # S3-native locking; no DynamoDB table required.
+    use_lockfile = true
   }
 }
 

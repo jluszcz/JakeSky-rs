@@ -1,6 +1,7 @@
 *zip
 .envrc
-.terraform*
+.terraform-validate/
+.terraform/
 /.claude
 /.idea
 /target
