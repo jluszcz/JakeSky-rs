@@ -3,9 +3,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::serde::ts_seconds;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
-use jluszcz_rust_utils::cache::{
-    CacheMode, dated_cache_path, try_cached_query, try_cached_query_json,
-};
+use jluszcz_rust_utils::cache::{CacheMode, dated_cache_path, try_cached_query_json};
 use jluszcz_rust_utils::query;
 use serde::Deserialize;
 use std::str::FromStr;
@@ -145,18 +143,19 @@ pub async fn get_weather(
         )
     })?;
 
-    let current_conditions = try_cached_query(cache_mode, &current_conditions_cache_path, || {
-        query_current_conditions(api_key, &location.id)
-    })
-    .await
-    .with_context(|| {
-        format!(
-            "Failed to get current conditions for location ID {}",
-            location.id
-        )
-    })?;
+    let current_conditions =
+        try_cached_query_json(cache_mode, &current_conditions_cache_path, || {
+            query_current_conditions(api_key, &location.id)
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to get current conditions for location ID {}",
+                location.id
+            )
+        })?;
 
-    let weather_data = try_cached_query(cache_mode, &weather_cache_path, || {
+    let weather_data = try_cached_query_json(cache_mode, &weather_cache_path, || {
         query_weather(api_key, &location.id)
     })
     .await
@@ -167,10 +166,8 @@ pub async fn get_weather(
         )
     })?;
 
-    let current = parse_current_conditions(&current_conditions, timezone)
-        .with_context(|| "Failed to parse current weather conditions")?;
-    let upcoming = parse_weather(&weather_data, timezone)
-        .with_context(|| "Failed to parse weather forecast data")?;
+    let current = first_current_conditions(current_conditions, timezone)?;
+    let upcoming = upcoming_weather(weather_data, timezone);
 
     Ok(WeatherForecast {
         timezone,
@@ -180,9 +177,10 @@ pub async fn get_weather(
     })
 }
 
-fn parse_current_conditions(response: &str, timezone: Tz) -> Result<Weather> {
-    let response: Vec<CurrentConditionsResponse> = serde_json::from_str(response)
-        .with_context(|| "Failed to deserialize current conditions JSON from AccuWeather")?;
+fn first_current_conditions(
+    response: Vec<CurrentConditionsResponse>,
+    timezone: Tz,
+) -> Result<Weather> {
     let curr = response
         .into_iter()
         .next()
@@ -190,14 +188,11 @@ fn parse_current_conditions(response: &str, timezone: Tz) -> Result<Weather> {
     Ok(current_to_weather(curr, timezone))
 }
 
-fn parse_weather(response: &str, timezone: Tz) -> Result<Vec<Weather>> {
-    let response: Vec<WeatherResponse> = serde_json::from_str(response)
-        .with_context(|| "Failed to deserialize weather forecast JSON from AccuWeather")?;
-
-    Ok(response
+fn upcoming_weather(response: Vec<WeatherResponse>, timezone: Tz) -> Vec<Weather> {
+    response
         .into_iter()
         .map(|w| forecast_to_weather(w, timezone))
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
