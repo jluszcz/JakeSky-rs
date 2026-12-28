@@ -1,11 +1,20 @@
 use crate::ai::AlertSummarize;
-use crate::alert_summary::{extract_phenomenon, is_vague_event, needs_summary};
+use crate::alert_summary::{extract_phenomenon, importance, is_vague_event, needs_summary};
 use crate::weather::{Weather, WeatherAlert};
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use log::{info, warn};
 use serde_json::{Value, json};
+use tokio::time::{Instant, timeout_at};
+
+/// How many alerts are read with their times. Any others are only named, which keeps a busy day
+/// short without hiding anything.
+const MAX_TIMED_ALERTS: usize = 3;
+
+/// Total time for summarizing alerts, however many need it. On top of the Lambda's 3-second
+/// weather timeout, this keeps the response inside Alexa's 8-second limit.
+const SUMMARY_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// How to refer to an alert when reading it aloud.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +31,7 @@ enum AlertSubject {
 async fn alert_subject<S: AlertSummarize>(
     alert: &WeatherAlert,
     summarizer: Option<&S>,
+    deadline: Instant,
 ) -> AlertSubject {
     let event_lower = alert.event.to_lowercase();
 
@@ -34,12 +44,11 @@ async fn alert_subject<S: AlertSummarize>(
     }
 
     if let Some(summarizer) = summarizer.filter(|_| needs_summary(alert)) {
-        match summarizer
-            .summarize_alert(&alert.event, &alert.description)
-            .await
-        {
-            Ok(phrase) => return AlertSubject::Phenomenon(phrase),
-            Err(e) => warn!("Bedrock summarization failed for {:?}: {e:#}", alert.event),
+        let summary = summarizer.summarize_alert(&alert.event, &alert.description);
+        match timeout_at(deadline, summary).await {
+            Ok(Ok(phrase)) => return AlertSubject::Phenomenon(phrase),
+            Ok(Err(e)) => warn!("Bedrock summarization failed for {:?}: {e:#}", alert.event),
+            Err(_) => warn!("No time left to summarize {:?}", alert.event),
         }
     }
 
@@ -134,36 +143,99 @@ fn format_temp_and_summary(temp: i64, summary: &str) -> String {
     )
 }
 
+/// An alert, or several overlapping ones about the same thing, as it will be read aloud.
+struct SpokenAlert {
+    subject: AlertSubject,
+    start: DateTime<Tz>,
+    end: DateTime<Tz>,
+}
+
+impl SpokenAlert {
+    /// True if `other` is about the same thing at an overlapping time.
+    fn overlaps(&self, other: &Self) -> bool {
+        self.subject == other.subject && self.start <= other.end && other.start <= self.end
+    }
+
+    fn name(&self) -> String {
+        match &self.subject {
+            AlertSubject::Event(name) => format!("a {name}"),
+            AlertSubject::Phenomenon(phenomenon) => phenomenon.clone(),
+        }
+    }
+
+    fn name_and_times(&self) -> String {
+        format!(
+            "{} {}",
+            self.name(),
+            format_alert_timerange(&self.start, &self.end)
+        )
+    }
+}
+
+/// Every alert, most important first, with overlapping alerts about the same thing merged.
+async fn spoken_alerts<S: AlertSummarize>(
+    alerts: &[WeatherAlert],
+    summarizer: Option<&S>,
+) -> Vec<SpokenAlert> {
+    let mut alerts: Vec<_> = alerts.iter().collect();
+    alerts.sort_by_key(|alert| importance(alert));
+
+    let deadline = Instant::now() + SUMMARY_BUDGET;
+    let mut spoken: Vec<SpokenAlert> = Vec::with_capacity(alerts.len());
+    for alert in alerts {
+        let subject = alert_subject(alert, summarizer, deadline).await;
+        // Two alerts that nothing could identify aren't known to be about the same thing.
+        let unidentified =
+            is_vague_event(&alert.event) && matches!(subject, AlertSubject::Event(_));
+        let mut merged = SpokenAlert {
+            subject,
+            start: alert.start,
+            end: alert.end,
+        };
+        let mut position = spoken.len();
+        // An alert can bridge several earlier ones that didn't overlap each other.
+        while !unidentified && let Some(index) = spoken.iter().position(|s| s.overlaps(&merged)) {
+            let same = spoken.remove(index);
+            merged.start = merged.start.min(same.start);
+            merged.end = merged.end.max(same.end);
+            position = position.min(index);
+        }
+        spoken.insert(position, merged);
+    }
+    spoken
+}
+
 async fn format_alerts<S: AlertSummarize>(
     alerts: &[WeatherAlert],
     summarizer: Option<&S>,
 ) -> String {
-    let count = alerts.len();
-    let mut parts = Vec::new();
+    let spoken = spoken_alerts(alerts, summarizer).await;
+    let (timed, untimed) = spoken.split_at(spoken.len().min(MAX_TIMED_ALERTS));
 
-    // Announce first 2 alerts, preferring a concrete phenomenon over the
-    // generic event name when the event is vague (e.g. "Special Weather
-    // Statement").
-    for (index, alert) in alerts.iter().take(2).enumerate() {
-        let time_range = format_alert_timerange(&alert.start, &alert.end);
-        let subject = alert_subject(alert, summarizer).await;
+    let opening = match timed.first().map(|alert| &alert.subject) {
+        Some(AlertSubject::Event(_)) => "There is",
+        Some(AlertSubject::Phenomenon(_)) => "There will be",
+        None => return String::new(),
+    };
+    let timed: Vec<_> = timed.iter().map(SpokenAlert::name_and_times).collect();
+    let mut text = format!("{opening} {}.", join_spoken(&timed));
 
-        let phrase = match (index, &subject) {
-            (0, AlertSubject::Event(name)) => format!("There is a {} {}", name, time_range),
-            (0, AlertSubject::Phenomenon(p)) => format!("There will be {} {}", p, time_range),
-            (_, AlertSubject::Event(name)) => format!("And a {} {}", name, time_range),
-            (_, AlertSubject::Phenomenon(p)) => format!("And {} {}", p, time_range),
-        };
-        parts.push(phrase);
+    if !untimed.is_empty() {
+        let untimed: Vec<_> = untimed.iter().map(SpokenAlert::name).collect();
+        text.push_str(&format!(" Also, {}.", join_spoken(&untimed)));
     }
 
-    if count > 2 {
-        let remaining = count - 2;
-        let plural = if remaining == 1 { "alert" } else { "alerts" };
-        parts.push(format!("And {} more {}", remaining, plural));
-    }
+    text
+}
 
-    parts.join(". ") + "."
+/// "a", "a and b", or "a, b, and c".
+fn join_spoken(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
 }
 
 fn format_alert_timerange(start: &DateTime<Tz>, end: &DateTime<Tz>) -> String {
@@ -453,7 +525,7 @@ mod test {
         assert!(forecast[1].contains("There is a"));
         assert!(forecast[1].contains("winter storm warning"));
         assert!(forecast[1].contains("flood watch"));
-        assert!(forecast[1].contains("And 1 more alert"));
+        assert!(forecast[1].contains("high wind warning"));
 
         Ok(())
     }
@@ -538,8 +610,8 @@ mod test {
         let forecast = to_forecast(weather, alerts, NO_SUMMARIZER).await?;
 
         assert_eq!(2, forecast.len());
-        assert!(forecast[1].contains("There will be dense fog"));
-        assert!(forecast[1].contains("And a flood watch"));
+        assert!(forecast[1].contains("There is a flood watch"));
+        assert!(forecast[1].contains(" and dense fog until"));
 
         Ok(())
     }
@@ -821,5 +893,155 @@ mod test {
         );
 
         Ok(())
+    }
+
+    fn alert_until(event: &str, description: &str, end: DateTime<Tz>) -> WeatherAlert {
+        WeatherAlert {
+            event: event.to_string(),
+            sender_name: "NWS".to_string(),
+            start: Utc::now().with_timezone(&Tz::UTC) - Duration::hours(1),
+            end,
+            description: description.to_string(),
+        }
+    }
+
+    /// Descriptions abridged from four real alerts OpenWeather returned together, all unnamed.
+    #[tokio::test]
+    async fn test_speaks_every_unnamed_alert_and_skips_replaced() {
+        let now = Utc::now().with_timezone(&Tz::UTC);
+        let end = now + Duration::hours(18);
+        let until = format!("until {}", speakable_moment(&end, &now));
+        let alerts = crate::alert_summary::retain_relevant(vec![
+            alert_until("", "The Coastal Flood Watch has been replaced.", end),
+            alert_until(
+                "",
+                "* WHAT...One to two feet of inundation in low-lying areas near shorelines and \
+                 tidal\nwaterways.\n\n* IMPACTS...Shallow pockets of flooding.",
+                end,
+            ),
+            alert_until(
+                "",
+                "* WHAT...East winds 25 to 35 mph with gusts up to 65 mph expected.\n\n\
+                 * IMPACTS...Damaging winds will blow down trees.",
+                end,
+            ),
+            alert_until(
+                "",
+                "* WHAT...Flooding caused by excessive rainfall continues to be\npossible.",
+                end,
+            ),
+        ]);
+
+        assert_eq!(
+            format_alerts(&alerts, NO_SUMMARIZER).await,
+            format!(
+                "There will be coastal flooding {until}, strong winds {until}, \
+                 and flooding {until}."
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_alerts_past_the_timed_limit_are_named_without_times() {
+        let now = Utc::now().with_timezone(&Tz::UTC);
+        let end = now + Duration::hours(18);
+        let until = format!("until {}", speakable_moment(&end, &now));
+        let alerts = vec![
+            alert_until("Dense Fog Advisory", "Dense fog", end),
+            alert_until("Frost Advisory", "Frost", end),
+            alert_until("Flood Warning", "Flooding", end),
+            alert_until("High Wind Warning", "Damaging winds", end),
+            alert_until("Tornado Warning", "A tornado", end),
+        ];
+
+        assert_eq!(
+            format_alerts(&alerts, NO_SUMMARIZER).await,
+            format!(
+                "There is a tornado warning {until}, a flood warning {until}, and a high wind \
+                 warning {until}. Also, a dense fog advisory and a frost advisory."
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_overlapping_alerts_for_the_same_thing_are_merged() {
+        let now = Utc::now().with_timezone(&Tz::UTC);
+        let end = now + Duration::hours(18);
+        let alerts = vec![
+            alert_until("", "Flooding", now + Duration::hours(3)),
+            alert_until("", "Flooding", end),
+        ];
+
+        assert_eq!(
+            format_alerts(&alerts, NO_SUMMARIZER).await,
+            format!(
+                "There will be flooding until {}.",
+                speakable_moment(&end, &now)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_alert_bridging_two_others_merges_all_three() {
+        let now = Utc::now().with_timezone(&Tz::UTC);
+        let end = now + Duration::hours(18);
+        let mut later = alert_until("", "Flooding", end);
+        later.start = now + Duration::hours(10);
+        let mut bridge = alert_until("", "Flooding", now + Duration::hours(12));
+        bridge.start = now + Duration::hours(2);
+        let alerts = vec![
+            alert_until("", "Flooding", now + Duration::hours(3)),
+            later,
+            bridge,
+        ];
+
+        assert_eq!(
+            format_alerts(&alerts, NO_SUMMARIZER).await,
+            format!(
+                "There will be flooding until {}.",
+                speakable_moment(&end, &now)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unidentified_alerts_are_not_merged() {
+        let end = Utc::now().with_timezone(&Tz::UTC) + Duration::hours(18);
+        let alerts = vec![
+            alert_until("", "Something unusual.", end),
+            alert_until("", "Something else.", end),
+        ];
+
+        let spoken = format_alerts(&alerts, NO_SUMMARIZER).await;
+        assert_eq!(spoken.matches("weather alert").count(), 2, "{spoken}");
+    }
+
+    #[tokio::test]
+    async fn test_separate_periods_of_the_same_thing_are_both_spoken() {
+        let now = Utc::now().with_timezone(&Tz::UTC);
+        let mut later = alert_until("", "Flooding", now + Duration::hours(50));
+        later.start = now + Duration::hours(40);
+        let alerts = vec![alert_until("", "Flooding", now + Duration::hours(3)), later];
+
+        let spoken = format_alerts(&alerts, NO_SUMMARIZER).await;
+        assert_eq!(spoken.matches("flooding").count(), 2, "{spoken}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_slow_summaries_share_one_budget() {
+        struct SlowSummarizer;
+        impl AlertSummarize for SlowSummarizer {
+            async fn summarize_alert(&self, _: &str, _: &str) -> Result<String> {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                Err(anyhow!("timed out"))
+            }
+        }
+        let end = Utc::now().with_timezone(&Tz::UTC) + Duration::hours(18);
+        let alerts = vec![alert_until("", "Something unusual.", end); 5];
+
+        let started = tokio::time::Instant::now();
+        format_alerts(&alerts, Some(&SlowSummarizer)).await;
+
+        assert!(started.elapsed() <= SUMMARY_BUDGET + std::time::Duration::from_millis(10));
     }
 }

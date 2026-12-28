@@ -30,21 +30,26 @@ assume it. The alarm mails the account's `alarms` SNS topic, which lives in the 
 NWS event names like "Special Weather Statement" say nothing useful out loud, so alerts go through three stages
 before they are read:
 
-1. **Exclusion** (`alert_summary.rs`) drops events not worth announcing, before the LLM fallback or the "and N more
-   alerts" count sees them. It matches the *whole* event name, so "Rip Current Statement" is silenced while "Rip
-   Current Warning" is still read. Add entries to `EXCLUDED_EVENTS` to silence more. OpenWeather's One Call 4.0
+1. **Exclusion** (`alert_summary.rs`) drops events not worth announcing, before the LLM fallback sees them. It
+   matches the *whole* event name, so "Rip Current Statement" is silenced while "Rip Current Warning" is still read. Add entries to `EXCLUDED_EVENTS` to silence more. OpenWeather's One Call 4.0
    can return an alert with an empty `event`, which no exclusion matches; it is treated as vague and read as
    "weather alert" if nothing better is found.
+   Notices that an alert was replaced or cancelled are dropped too: OpenWeather lists them beside the live alert,
+   with the original times and no other marker, so they would be read as a duplicate.
 2. **Rules first** (`alert_summary.rs`) mine the alert *description* for what is actually being warned about.
 3. **Bedrock only if the rules come up empty** (`ai.rs`). A run with no vague alerts never loads AWS config or
    credentials — keep it that way. On failure the raw event name is read.
+
+Every remaining alert is read, most important first. OpenWeather supplies no severity, so `importance`
+(`alert_summary.rs`) infers it from the text.
 
 These constraints are load-bearing and easy to undo by accident:
 
 - **`BEDROCK_TIMEOUT` is 2 seconds** against a 10-second Lambda timeout, because the response still has to be
   rendered afterwards. Failing fast into the event-name fallback beats a voice request that times out.
-- **`WEATHER_TIMEOUT` (`lambda.rs`) is 3 seconds** against Alexa's 8-second limit, with up to two sequential Bedrock
-  calls (one per announced alert) and rendering still to come. A failed or slow weather fetch is answered with a
+- **`WEATHER_TIMEOUT` (`lambda.rs`) is 3 seconds** against Alexa's 8-second limit, with Bedrock calls and
+  rendering still to come. `SUMMARY_BUDGET` (`alexa.rs`) caps those sequential calls at 4 seconds in total, however
+  many alerts need one. A failed or slow weather fetch is answered with a
   spoken apology, which is a *successful* invocation, so the errors alarm never sees it. A log metric filter on the
   apology's "Weather fetch" ERROR lines drives a separate `jakesky-weather-unavailable` alarm to the same topic.
 - **`ALERT_TIMEOUT` (`open_weather.rs`) is 1 second**, inside `WEATHER_TIMEOUT`: One Call 4.0 serves each alert from
