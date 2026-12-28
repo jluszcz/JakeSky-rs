@@ -122,11 +122,18 @@ struct InnerWeather {
     main: String,
 }
 
+/// OpenWeather's condition group, reworded to be spoken after a temperature: "38 and Raining".
 fn normalize_weather(weather: &str) -> String {
-    if weather.eq_ignore_ascii_case("Clouds") {
-        "Cloudy"
-    } else {
-        weather
+    match weather.to_ascii_lowercase().as_str() {
+        "clouds" => "Cloudy",
+        "rain" => "Raining",
+        "drizzle" => "Drizzling",
+        "snow" => "Snowing",
+        "mist" => "Misty",
+        "fog" => "Foggy",
+        "haze" => "Hazy",
+        "smoke" => "Smoky",
+        _ => weather,
     }
     .to_string()
 }
@@ -394,10 +401,28 @@ mod test {
         let weathers = parse_weather(&current.data[0], &hourly.data, timezone)?;
 
         assert_eq!(weathers.len(), 3);
-        assert_eq!(weathers[0].summary, "Rain and Mist");
+        assert_eq!(weathers[0].summary, "Raining and Misty");
         assert_eq!(weathers[2].summary, "Cloudy");
         assert_eq!(current.data[0].alerts.len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn test_normalize_weather_reads_naturally_after_a_temperature() {
+        for (condition, expected) in [
+            ("Clouds", "Cloudy"),
+            ("Rain", "Raining"),
+            ("rain", "Raining"),
+            ("Drizzle", "Drizzling"),
+            ("Snow", "Snowing"),
+            ("Mist", "Misty"),
+            ("Fog", "Foggy"),
+            ("Haze", "Hazy"),
+            ("Smoke", "Smoky"),
+            ("Clear", "Clear"),
+        ] {
+            assert_eq!(normalize_weather(condition), expected);
+        }
     }
 
     #[test]
