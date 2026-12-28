@@ -158,7 +158,14 @@ impl SpokenAlert {
 
     fn name(&self) -> String {
         match &self.subject {
-            AlertSubject::Event(name) => format!("a {name}"),
+            AlertSubject::Event(name) => {
+                let article = if name.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                    "an"
+                } else {
+                    "a"
+                };
+                format!("{article} {name}")
+            }
             AlertSubject::Phenomenon(phenomenon) => phenomenon.clone(),
         }
     }
@@ -178,7 +185,7 @@ async fn spoken_alerts<S: AlertSummarize>(
     summarizer: Option<&S>,
 ) -> Vec<SpokenAlert> {
     let mut alerts: Vec<_> = alerts.iter().collect();
-    alerts.sort_by_key(|alert| importance(alert));
+    alerts.sort_by_cached_key(|alert| importance(alert));
 
     let deadline = Instant::now() + SUMMARY_BUDGET;
     let mut spoken: Vec<SpokenAlert> = Vec::with_capacity(alerts.len());
@@ -221,8 +228,14 @@ async fn format_alerts<S: AlertSummarize>(
     let mut text = format!("{opening} {}.", join_spoken(&timed));
 
     if !untimed.is_empty() {
-        let untimed: Vec<_> = untimed.iter().map(SpokenAlert::name).collect();
-        text.push_str(&format!(" Also, {}.", join_spoken(&untimed)));
+        // Without times, separate periods of the same thing would sound like a mistake.
+        let mut names: Vec<String> = Vec::with_capacity(untimed.len());
+        for name in untimed.iter().map(SpokenAlert::name) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        text.push_str(&format!(" Also, {}.", join_spoken(&names)));
     }
 
     text
@@ -1043,5 +1056,35 @@ mod test {
         format_alerts(&alerts, Some(&SlowSummarizer)).await;
 
         assert!(started.elapsed() <= SUMMARY_BUDGET + std::time::Duration::from_millis(10));
+    }
+
+    #[tokio::test]
+    async fn test_untimed_alerts_are_not_repeated() {
+        let now = Utc::now().with_timezone(&Tz::UTC);
+        let end = now + Duration::hours(3);
+        let mut later = alert_until("Dense Fog Advisory", "", now + Duration::hours(50));
+        later.start = now + Duration::hours(40);
+        let alerts = vec![
+            alert_until("Tornado Warning", "", end),
+            alert_until("Flood Warning", "", end),
+            alert_until("High Wind Warning", "", end),
+            alert_until("Dense Fog Advisory", "", end),
+            later,
+        ];
+
+        let spoken = format_alerts(&alerts, NO_SUMMARIZER).await;
+        assert!(spoken.ends_with(" Also, a dense fog advisory."), "{spoken}");
+    }
+
+    #[tokio::test]
+    async fn test_event_starting_with_a_vowel_takes_an() {
+        let end = Utc::now().with_timezone(&Tz::UTC) + Duration::hours(3);
+        let alerts = vec![alert_until("Ice Storm Warning", "", end)];
+
+        let spoken = format_alerts(&alerts, NO_SUMMARIZER).await;
+        assert!(
+            spoken.starts_with("There is an ice storm warning "),
+            "{spoken}"
+        );
     }
 }

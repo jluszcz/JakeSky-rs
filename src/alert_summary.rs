@@ -19,8 +19,9 @@ pub fn is_excluded_event(event: &str) -> bool {
 /// has been replaced." OpenWeather keeps listing these, with the original times, beside the
 /// alert that took over.
 ///
-/// Only an opening sentence of the form "The <product> has been ..." counts: a live alert can
-/// mention further down that it replaces another. Even then, any sign that something is still in
+/// Only an opening sentence that ends there counts. One that goes on, as in "... has been cancelled
+/// for Essex County" or "... has been replaced by a Winter Storm Warning", leaves something live,
+/// and a live alert can mention further down that it replaces another. Even then, any sign that something is still in
 /// force keeps the alert: reading a stale one is better than silencing a live one.
 pub fn is_superseded(description: &str) -> bool {
     const PRODUCTS: &[&str] = &["watch", "warning", "advisory", "statement"];
@@ -38,6 +39,9 @@ pub fn is_superseded(description: &str) -> bool {
         "remain in effect",
         "still in effect",
         "continues in effect",
+        "now in effect",
+        "in effect until",
+        "in effect from",
         "continues for",
         "continues until",
     ];
@@ -46,11 +50,15 @@ pub fn is_superseded(description: &str) -> bool {
     if !desc.starts_with("the ") || STILL_LIVE.iter().any(|phrase| desc.contains(phrase)) {
         return false;
     }
-    let opening = desc.split('.').next().unwrap_or_default();
+    let opening = desc.split('.').next().unwrap_or_default().trim_end();
+    // "... has been cancelled and is no longer in effect" says the same thing twice.
+    let opening = opening
+        .strip_suffix(" and is no longer in effect")
+        .unwrap_or(opening);
     PRODUCTS.iter().any(|product| {
         ENDINGS
             .iter()
-            .any(|ending| opening.contains(&format!(" {product} {ending}")))
+            .any(|ending| opening.ends_with(&format!(" {product} {ending}")))
     })
 }
 
@@ -86,6 +94,15 @@ pub fn importance(alert: &WeatherAlert) -> (u8, u8) {
     };
 
     let event = alert.event.to_lowercase();
+    let is_named_but_vague = is_vague_event(&event) && !event.trim().is_empty();
+    let hazard = if contains_word(&event, "hurricane") {
+        1
+    } else if is_named_but_vague {
+        // Statements and outlooks mention even hazards that merely "cannot be ruled out".
+        hazard.max(2)
+    } else {
+        hazard
+    };
     // These hazards are usually minor, but NWS issues warnings only for dangerous ones. An
     // unnamed alert has just its description to say so.
     let is_severe = contains_word(&event, "warning")
@@ -97,10 +114,7 @@ pub fn importance(alert: &WeatherAlert) -> (u8, u8) {
         0
     } else if contains_word(&event, "watch") {
         1
-    } else if contains_word(&event, "advisory")
-        // Vague but named: a statement or an outlook, which is weaker than a watch.
-        || (is_vague_event(&event) && !event.trim().is_empty())
-    {
+    } else if contains_word(&event, "advisory") || is_named_but_vague {
         2
     } else {
         u8::from(is_only_possible(&alert.description))
@@ -109,13 +123,16 @@ pub fn importance(alert: &WeatherAlert) -> (u8, u8) {
     (hazard, certainty)
 }
 
-/// True if the "* WHAT..." section, which states the hazard itself, calls it "possible", as
-/// watches do. Other sections use the word for side effects of a hazard that is expected.
+/// True if the hazard is called "possible", as in watches. Only the "* WHAT..." section, which
+/// states the hazard itself, is read when there is one: other sections use the word for side
+/// effects of a hazard that is expected.
 fn is_only_possible(description: &str) -> bool {
-    normalize(description)
+    let desc = normalize(description);
+    let hazard = desc
         .split("* ")
         .find(|section| section.starts_with("what"))
-        .is_some_and(|what| contains_word(what, "possible"))
+        .unwrap_or(&desc);
+    contains_word(hazard, "possible")
 }
 
 /// Drop the alerts not worth announcing, preserving the order of the rest.
@@ -614,6 +631,50 @@ mod test {
                 ("", true),
                 ("Dense Fog Advisory", false),
             ]
+        );
+    }
+
+    #[test]
+    fn partly_cancelled_or_succeeded_alerts_are_not_superseded() {
+        for description in [
+            "The Flood Warning is no longer in effect for the Charles River. Flooding continues \
+             on the Neponset River near Dedham.",
+            "The Heat Advisory has been cancelled. An Excessive Heat Warning is now in effect \
+             until 8 PM.",
+            "The Winter Storm Watch has been replaced by a Winter Storm Warning. Total snow 8 to \
+             12 inches.",
+        ] {
+            assert!(!is_superseded(description), "{description}");
+        }
+    }
+
+    #[test]
+    fn outlook_mentioning_a_tornado_ranks_below_warnings() {
+        let outlook = test_alert(
+            "Hazardous Weather Outlook",
+            "An isolated tornado cannot be ruled out.",
+        );
+        for event in ["Flash Flood Warning", "Hurricane Warning", "Flood Warning"] {
+            assert!(
+                importance(&test_alert(event, "")) < importance(&outlook),
+                "{event}"
+            );
+        }
+    }
+
+    #[test]
+    fn hurricane_warning_ranks_above_other_unrecognized_hazards() {
+        assert!(
+            importance(&test_alert("Hurricane Warning", ""))
+                < importance(&test_alert("High Wind Warning", ""))
+        );
+    }
+
+    #[test]
+    fn possible_hazard_without_a_what_section_ranks_below_a_certain_one() {
+        assert!(
+            importance(&test_alert("", "Flooding is expected in low-lying areas."))
+                < importance(&test_alert("", "Flooding is possible in low-lying areas."))
         );
     }
 }
